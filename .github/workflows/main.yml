@@ -1,0 +1,126 @@
+name: "Windows RDP Tailscale Workflow"
+on:
+  workflow_dispatch:
+
+jobs:
+  secure-rdp:
+    runs-on: windows-2022
+    timeout-minutes: 180
+
+    steps:
+      - name: Configure Core RDP Settings
+        shell: pwsh
+        run: |
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+            -Name "fDenyTSConnections" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+            -Name "UserAuthentication" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+            -Name "SecurityLayer" -Value 0 -Force
+
+          netsh advfirewall firewall delete rule name="RDP-Tailscale" 2>$null | Out-Null
+          netsh advfirewall firewall add rule name="RDP-Tailscale" `
+            dir=in action=allow protocol=TCP localport=3389 | Out-Null
+
+          Restart-Service -Name TermService -Force
+
+      - name: Create RDP User
+        shell: pwsh
+        run: |
+          $password = "${{ secrets.RDP_PASSWORD }}"
+          if ([string]::IsNullOrWhiteSpace($password)) {
+            $bytes = New-Object byte[] 12
+            [System.Security.Cryptography.RandomNumberGenerator]::Fill($bytes)
+            $password = "RdP!" + [Convert]::ToBase64String($bytes)
+          }
+
+          $securePass = ConvertTo-SecureString $password -AsPlainText -Force
+          if (-not (Get-LocalUser -Name "RDP" -ErrorAction SilentlyContinue)) {
+            New-LocalUser -Name "RDP" -Password $securePass -AccountNeverExpires | Out-Null
+          } else {
+            Set-LocalUser -Name "RDP" -Password $securePass
+          }
+
+          Add-LocalGroupMember -Group "Administrators" -Member "RDP" -ErrorAction SilentlyContinue
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "RDP" -ErrorAction SilentlyContinue
+
+          "::add-mask::$password"
+          "RDP_USER=RDP" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "RDP_PASS=$password" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Install Tailscale
+        shell: pwsh
+        run: |
+          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
+          $installerPath = "$env:TEMP\tailscale.msi"
+
+          Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath -UseBasicParsing
+          $proc = Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/qn", "/norestart" -Wait -PassThru
+          Remove-Item $installerPath -Force
+
+          if ($proc.ExitCode -ne 0) {
+            throw "Tailscale MSI failed with exit code $($proc.ExitCode)"
+          }
+
+      - name: Establish Tailscale Connection
+        shell: pwsh
+        run: |
+          $tsExe = "$env:ProgramFiles\Tailscale\tailscale.exe"
+          & $tsExe up --authkey="${{ secrets.TAILSCALE_AUTHKEY }}" --hostname="gh-runner-$env:GITHUB_RUN_ID"
+
+          $tsIP = $null
+          for ($i = 0; $i -lt 15; $i++) {
+            $rawIp = & $tsExe ip -4 2>$null
+            if ($rawIp) {
+              $candidate = (@($rawIp)[0]).Trim()
+              if ($candidate -match '^\d{1,3}(\.\d{1,3}){3}$') {
+                $tsIP = $candidate
+                break
+              }
+            }
+            Start-Sleep -Seconds 4
+          }
+
+          if (-not $tsIP) {
+            throw "Tailscale IPv4 was not assigned in time."
+          }
+
+          "TAILSCALE_IP=$tsIP" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Verify RDP Accessibility
+        shell: pwsh
+        run: |
+          Write-Host "Tailscale IP: $env:TAILSCALE_IP"
+          $testResult = Test-NetConnection -ComputerName $env:TAILSCALE_IP -Port 3389 -WarningAction SilentlyContinue
+          if (-not $testResult.TcpTestSucceeded) {
+            throw "TCP test to $env:TAILSCALE_IP:3389 failed."
+          }
+          Write-Host "RDP port 3389 reachable over Tailscale."
+
+      - name: Stage Startup Script and Keep Session Alive
+        shell: pwsh
+        run: |
+          Write-Host "=== RDP ACCESS ==="
+          Write-Host "Host:     $env:TAILSCALE_IP"
+          Write-Host "Username: $env:RDP_USER"
+          Write-Host "Password: $env:RDP_PASS"
+          Write-Host "=================="
+
+          $startupPath = "C:\Users\RDP\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup"
+          $downloadUrl = "https://gitlab.com/MR.English2008/pcme_rdp/-/raw/main/Downloads.bat"
+          $downloadPath = "$startupPath\Downloads.bat"
+
+          try {
+            New-Item -ItemType Directory -Path $startupPath -Force | Out-Null
+            Invoke-WebRequest -Uri $downloadUrl -OutFile $downloadPath -UseBasicParsing
+            Write-Host "Downloaded Downloads.bat to $downloadPath"
+            & cmd.exe /c $downloadPath
+          }
+          catch {
+            Write-Warning "Failed to fetch or run Downloads.bat: $($_.Exception.Message)"
+          }
+
+          while ($true) {
+            Write-Host "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] Session active. Cancel workflow to stop."
+            Start-Sleep -Seconds 300
+          }
